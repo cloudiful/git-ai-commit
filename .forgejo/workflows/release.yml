@@ -1,0 +1,334 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: validate tag and versions
+    runs-on: aio
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate strict tag and version parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          echo "tag=${TAG}"
+          if ! [[ "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "error: tag '${TAG}' is not strict vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "version=${VERSION}"
+          CARGO_VERSION="$(awk -F'"' '/^\[package\]/{in_package=1; next} /^\[/{in_package=0} in_package && /^version = /{print $2; exit}' Cargo.toml)"
+          echo "cargo=${CARGO_VERSION}"
+          if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "error: tag version '${VERSION}' != Cargo.toml '${CARGO_VERSION}'" >&2
+            exit 1
+          fi
+          echo "version parity ok: ${VERSION}"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [validate]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: aio
+            target: x86_64-unknown-linux-gnu
+            asset_name: git-ai-commit-linux-amd64
+            binary_path: target/x86_64-unknown-linux-gnu/release/git-ai-commit
+          - runner: aio
+            target: x86_64-unknown-linux-musl
+            asset_name: git-ai-commit-linux-amd64-musl
+            binary_path: target/x86_64-unknown-linux-musl/release/git-ai-commit
+          - runner: macos-arm64
+            target: aarch64-apple-darwin
+            asset_name: git-ai-commit-macos-arm64
+            binary_path: target/aarch64-apple-darwin/release/git-ai-commit
+          - runner: windows-amd64
+            target: x86_64-pc-windows-msvc
+            zip_name: git-ai-commit-windows-amd64.zip
+            msi_name: git-ai-commit-windows-amd64.msi
+            binary_path: target/x86_64-pc-windows-msvc/release/git-ai-commit.exe
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Ensure Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Verify native host triple
+        if: runner.os != 'Windows' && matrix.target != 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST="$(rustc -vV | sed -n 's/^host: //p')"
+          echo "host=${HOST} target=${{ matrix.target }}"
+          if [[ "${HOST}" != "${{ matrix.target }}" ]]; then
+            echo "error: runner host '${HOST}' != matrix target '${{ matrix.target }}'; refusing cross-compile" >&2
+            exit 1
+          fi
+
+      - name: Verify native host triple (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+          Write-Output "host=$hostTriple target=${{ matrix.target }}"
+          if ($hostTriple -ne '${{ matrix.target }}') {
+            Write-Error "error: runner host '$hostTriple' != matrix target '${{ matrix.target }}'; refusing cross-compile"
+            exit 1
+          }
+
+      - name: Prepare unprivileged musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${RUNNER_TEMP:-${GITHUB_WORKSPACE:-}}"
+          if [[ -z "$base" ]]; then
+            echo "Missing runner temp and workspace" >&2
+            exit 1
+          fi
+          mkdir -p "$base"
+          root="$(mktemp -d "$base/git-ai-commit-musl.XXXXXX")"
+          echo "GIT_AI_COMMIT_MUSL_ROOT=$root" >> "$GITHUB_ENV"
+          mkdir -p "$root/debs" "$root/sysroot" "$root/bin"
+          (
+            cd "$root/debs"
+            apt-get download musl-tools musl-dev
+            for deb in ./*.deb; do
+              dpkg-deb -x "$deb" "$root/sysroot"
+            done
+          )
+          specs="$root/sysroot/usr/lib/x86_64-linux-musl/musl-gcc.specs"
+          sed -i \
+            -e "s|/usr/include/x86_64-linux-musl|$root/sysroot/usr/include/x86_64-linux-musl|g" \
+            -e "s|/usr/lib/x86_64-linux-musl|$root/sysroot/usr/lib/x86_64-linux-musl|g" \
+            "$specs"
+          cat > "$root/bin/musl-gcc" <<EOF
+          #!/bin/sh
+          exec gcc "\$@" -specs "$specs"
+          EOF
+          chmod +x "$root/bin/musl-gcc"
+          "$root/bin/musl-gcc" --version
+          echo "CC_x86_64_unknown_linux_musl=$root/bin/musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=$root/bin/musl-gcc" >> "$GITHUB_ENV"
+
+      - name: Build release binary
+        run: cargo build --release --target "${{ matrix.target }}"
+
+      - name: Clean up unprivileged musl toolchain
+        if: always() && matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${GIT_AI_COMMIT_MUSL_ROOT:-}"
+          if [[ -z "$root" ]]; then
+            exit 0
+          fi
+          base="${RUNNER_TEMP:-${GITHUB_WORKSPACE:-}}"
+          if [[ -z "$base" ]]; then
+            echo "Missing runner temp and workspace" >&2
+            exit 1
+          fi
+          if [[ "$(dirname -- "$root")" != "$base" || ! "$(basename -- "$root")" =~ ^git-ai-commit-musl\.[A-Za-z0-9]{6}$ ]]; then
+            echo "Refusing to remove unexpected musl workspace: $root" >&2
+            exit 1
+          fi
+          rm -rf -- "$root"
+
+      - name: Prepare Unix release artifacts
+        if: runner.os != 'Windows'
+        run: |
+          install -m 0755 "${{ matrix.binary_path }}" "${{ matrix.asset_name }}"
+
+      - name: Verify musl release artifact
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          test -x "${{ matrix.binary_path }}"
+          file "${{ matrix.binary_path }}" | grep -E 'ELF 64-bit.*x86-64'
+          if readelf -l "${{ matrix.binary_path }}" | grep -q 'INTERP'; then
+            echo "musl binary must not contain a dynamic loader" >&2
+            exit 1
+          fi
+          test -x "${{ matrix.asset_name }}"
+          file "${{ matrix.asset_name }}" | grep -E 'ELF 64-bit.*x86-64'
+          if readelf -l "${{ matrix.asset_name }}" | grep -q 'INTERP'; then
+            echo "musl release asset must not contain a dynamic loader" >&2
+            exit 1
+          fi
+          cmp "${{ matrix.binary_path }}" "${{ matrix.asset_name }}"
+
+      - name: Prepare Windows release artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item "${{ matrix.binary_path }}" "git-ai-commit.exe"
+          Compress-Archive -Path "git-ai-commit.exe" -DestinationPath "${{ matrix.zip_name }}" -Force
+          Remove-Item "git-ai-commit.exe" -Force
+
+      - name: Install WiX Toolset (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:GITHUB_WORKSPACE }
+          $toolPath = Join-Path $root ("git-ai-commit-wix-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $toolPath | Out-Null
+          dotnet tool install wix --version 6.0.2 --tool-path $toolPath
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed with exit code $LASTEXITCODE" }
+          $env:PATH = "$toolPath;$env:PATH"
+          wix extension add WixToolset.UI.wixext/6.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed with exit code $LASTEXITCODE" }
+          wix --version
+          Add-Content -Path $env:GITHUB_PATH -Value $toolPath
+          Add-Content -Path $env:GITHUB_ENV -Value "GIT_AI_COMMIT_WIX_TOOL_PATH=$toolPath"
+
+      - name: Build MSI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $msiVersion = $tag -replace '^v', ''
+          if ($msiVersion -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Error "Tag '$tag' must be strict numeric MAJOR.MINOR.PATCH (for example v1.2.3)."
+            exit 1
+          }
+          $zipName = '${{ matrix.zip_name }}'
+          $msiName = '${{ matrix.msi_name }}'
+          $wixArch = 'x64'
+          New-Item -ItemType Directory -Force -Path msi-stage | Out-Null
+          Copy-Item -Path "${{ matrix.binary_path }}" -Destination 'msi-stage\git-ai-commit.exe' -Force
+          $wixLog = 'wix-build-${{ matrix.target }}.log'
+          if (Test-Path $wixLog) { Remove-Item $wixLog -Force }
+          wix build wix/git-ai-commit.wxs wix/Shortcuts.wxs wix/ShortcutOptionsDlg.wxs -arch $wixArch -d SourceDir=msi-stage -d Version=$msiVersion -ext WixToolset.UI.wixext -o $msiName *>&1 | Tee-Object -FilePath $wixLog
+          if ($LASTEXITCODE -ne 0) {
+            $wixExit = $LASTEXITCODE
+            $wixDetail = ''
+            if (Test-Path $wixLog) {
+              $wixLines = Get-Content -Path $wixLog | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 20
+              $wixDetail = ($wixLines -join ' ')
+              if ($wixDetail.Length -gt 2000) { $wixDetail = $wixDetail.Substring($wixDetail.Length - 2000) }
+              $wixDetail = $wixDetail -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            }
+            if ([string]::IsNullOrWhiteSpace($wixDetail)) { $wixDetail = 'see wix-build log artifact' }
+            Write-Output "::error::wix build failed (exit $wixExit): $wixDetail"
+            exit $wixExit
+          }
+          Remove-Item *.wixpdb -Force -ErrorAction SilentlyContinue
+          if (Test-Path $wixLog) { Remove-Item $wixLog -Force }
+          Get-ChildItem $zipName, $msiName
+
+      - name: Clean up WiX tool path (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolPath = $env:GIT_AI_COMMIT_WIX_TOOL_PATH
+          if (-not $toolPath) { exit 0 }
+          $root = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:GITHUB_WORKSPACE }
+          $resolvedRoot = (Resolve-Path $root).Path
+          $resolvedToolPath = [System.IO.Path]::GetFullPath($toolPath)
+          if (-not $resolvedToolPath.StartsWith("$resolvedRoot$([System.IO.Path]::DirectorySeparatorChar)git-ai-commit-wix-")) {
+            Write-Error "Refusing to remove unexpected WiX tool path: $resolvedToolPath"
+            exit 1
+          }
+          Remove-Item -LiteralPath $resolvedToolPath -Recurse -Force -ErrorAction Stop
+
+      - name: Upload WiX build log (Windows)
+        if: failure() && runner.os == 'Windows'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          overwrite: true
+          name: wix-build-log-${{ matrix.target }}
+          path: wix-build-${{ matrix.target }}.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload native artifact (Unix)
+        if: runner.os != 'Windows'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          overwrite: true
+          name: native-${{ github.run_id }}-${{ matrix.target }}
+          path: ${{ matrix.asset_name }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload native artifact (Windows zip)
+        if: runner.os == 'Windows'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          overwrite: true
+          name: native-${{ github.run_id }}-${{ matrix.target }}
+          path: ${{ matrix.zip_name }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload native artifact (Windows MSI)
+        if: runner.os == 'Windows'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          overwrite: true
+          name: native-${{ github.run_id }}-${{ matrix.target }}-msi
+          path: ${{ matrix.msi_name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release
+    needs: [build]
+    uses: actions/workflows/.forgejo/workflows/packaged-release.yml@main
+    with:
+      release_manifest: &release_manifest '{"artifacts":[{"key":"x86_64-unknown-linux-gnu","name":"git-ai-commit-linux-amd64"},{"key":"x86_64-unknown-linux-musl","name":"git-ai-commit-linux-amd64-musl"},{"key":"aarch64-apple-darwin","name":"git-ai-commit-macos-arm64"},{"key":"x86_64-pc-windows-msvc","name":"git-ai-commit-windows-amd64.zip"},{"key":"x86_64-pc-windows-msvc-msi","name":"git-ai-commit-windows-amd64.msi"}],"sources":[],"releaseNotes":false}'
+      binary: git-ai-commit
+      github_repository: cloudiful/git-ai-commit
+      publish: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    secrets:
+      GH_RELEASE_APP_ID: ${{ secrets.GH_RELEASE_APP_ID }}
+      GH_RELEASE_PRIVATE_KEY: ${{ secrets.GH_RELEASE_PRIVATE_KEY }}
+
+  homebrew:
+    name: homebrew
+    needs: [release]
+    uses: actions/workflows/.forgejo/workflows/homebrew.yml@main
+    with:
+      release_manifest: *release_manifest
+      binary: git-ai-commit
+      github_repository: cloudiful/git-ai-commit
+      homebrew_formula: git-ai-commit
+      publish: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    secrets:
+      GH_RELEASE_APP_ID: ${{ secrets.GH_RELEASE_APP_ID }}
+      GH_RELEASE_PRIVATE_KEY: ${{ secrets.GH_RELEASE_PRIVATE_KEY }}

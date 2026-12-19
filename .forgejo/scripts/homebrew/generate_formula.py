@@ -1,18 +1,9 @@
-#!/usr/bin/env python3
-"""Render the git-ai-commit Homebrew formula from GitHub release metadata.
-
-The script validates the release and its three binary assets before rendering.
-Writing is limited to Formula/git-ai-commit.rb inside an explicitly supplied tap
-checkout; it never runs git or touches any other path.
-"""
-
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -41,9 +32,15 @@ STABLE_URL = re.compile(
 
 ASSETS = {
     "git-ai-commit-macos-arm64": "MACOS_ARM64",
-    "git-ai-commit-linux-arm64": "LINUX_ARM64",
     "git-ai-commit-linux-amd64": "LINUX_AMD64",
 }
+EXTRA_ASSETS = (
+    "git-ai-commit-linux-amd64-musl",
+    "git-ai-commit-windows-amd64.zip",
+    "git-ai-commit-windows-amd64.msi",
+    "SHA256SUMS",
+)
+EXPECTED_ASSETS = frozenset(ASSETS) | frozenset(EXTRA_ASSETS)
 
 
 class FormulaError(Exception):
@@ -56,7 +53,7 @@ def parse_version(tag: str) -> tuple[int, int, int]:
         raise FormulaError(
             f"release tag must be stable vMAJOR.MINOR.PATCH: {tag!r}"
         )
-    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+    return tuple(int(part) for part in match.groups())
 
 
 def format_version(version: tuple[int, int, int]) -> str:
@@ -104,11 +101,22 @@ def validate_release(
             raise FormulaError(f"duplicate release asset: {name}")
         by_name[name] = asset
 
+    names = set(by_name)
+    if names != EXPECTED_ASSETS:
+        details = []
+        missing = sorted(EXPECTED_ASSETS - names)
+        unexpected = sorted(names - EXPECTED_ASSETS)
+        if missing:
+            details.append("missing " + ", ".join(missing))
+        if unexpected:
+            details.append("unexpected " + ", ".join(unexpected))
+        raise FormulaError(
+            "release assets do not match the expected set (" + "; ".join(details) + ")"
+        )
+
     values: dict[str, str] = {}
-    for name, prefix in ASSETS.items():
-        asset = by_name.get(name)
-        if asset is None:
-            raise FormulaError(f"missing release asset: {name}")
+    for name in sorted(EXPECTED_ASSETS):
+        asset = by_name[name]
         if asset.get("state") != "uploaded":
             raise FormulaError(
                 f"release asset {name} is not uploaded: {asset.get('state')!r}"
@@ -128,8 +136,10 @@ def validate_release(
                 f"release asset {name} has unexpected download URL: {url!r}"
             )
 
-        values[f"{prefix}_URL"] = expected
-        values[f"{prefix}_SHA256"] = digest_match.group(1)
+        if name in ASSETS:
+            prefix = ASSETS[name]
+            values[f"{prefix}_URL"] = expected
+            values[f"{prefix}_SHA256"] = digest_match.group(1)
 
     return version, values
 
@@ -195,14 +205,16 @@ def existing_version(text: str) -> tuple[int, int, int]:
     return url_version
 
 
-def check_existing_formula(text: str, version: tuple[int, int, int]) -> None:
+def check_existing_formula(
+    text: str, version: tuple[int, int, int], overwrite: bool = False
+) -> None:
     current = existing_version(text)
     if current > version:
         raise FormulaError(
             f"refusing to downgrade existing {format_version(current)} "
             f"formula to {format_version(version)}"
         )
-    if current == version:
+    if current == version and not overwrite:
         raise FormulaError(
             f"existing formula already declares {format_version(version)} "
             "with different content"
@@ -226,30 +238,13 @@ def write_formula(path: Path, text: str) -> None:
         raise
 
 
-def load_release(path: Path | None, tag: str | None) -> object:
-    if path is not None:
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except OSError as error:
-            raise FormulaError(f"cannot read {path}: {error}") from error
-        except json.JSONDecodeError as error:
-            raise FormulaError(f"invalid JSON in {path}: {error}") from error
-
-    if not tag:
-        raise FormulaError("--tag is required when reading release metadata from GitHub")
-    parse_version(tag)
-    result = subprocess.run(
-        ["gh", "api", f"repos/{REPO}/releases/tags/{tag}"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        detail = result.stderr.strip() or f"exit code {result.returncode}"
-        raise FormulaError(f"gh api failed for {tag}: {detail}")
+def load_release(path: Path) -> object:
     try:
-        return json.loads(result.stdout)
+        return json.loads(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise FormulaError(f"cannot read {path}: {error}") from error
     except json.JSONDecodeError as error:
-        raise FormulaError(f"gh api returned invalid JSON: {error}") from error
+        raise FormulaError(f"invalid JSON in {path}: {error}") from error
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -268,7 +263,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--release-json",
         type=Path,
-        help="read release metadata from this JSON file instead of gh api",
+        required=True,
+        help="read release metadata from this snapshot JSON file",
     )
     return parser
 
@@ -276,8 +272,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    overwrite = os.environ.get("OVERWRITE_RELEASE", "").strip().lower() in ("true", "1")
     try:
-        release = load_release(args.release_json, args.tag)
+        release = load_release(args.release_json)
         version, text = render_formula(release, args.tag)
 
         formula_path = None
@@ -287,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             if formula_path.exists():
                 existing_text = formula_path.read_text(encoding="utf-8")
                 if existing_text != text:
-                    check_existing_formula(existing_text, version)
+                    check_existing_formula(existing_text, version, overwrite)
             elif not formula_path.parent.is_dir():
                 raise FormulaError(
                     f"not a tap checkout (missing {formula_path.parent}): {args.tap}"

@@ -35,10 +35,6 @@ class RenderTest(unittest.TestCase):
             text,
         )
         self.assertIn(
-            "ebfb27e1b904e6366ba92c00a318f23e077fd2bd849e3c9e3dcc4eb2a848e3f4",
-            text,
-        )
-        self.assertIn(
             "0169c01eaae1f306ca7d52c20e358853d99d9c8208f70fce6475696aaa248f63",
             text,
         )
@@ -53,6 +49,7 @@ class RenderTest(unittest.TestCase):
             'shell_output("#{bin}/git-ai-commit --version")', text
         )
         self.assertNotIn("x86_64-apple-darwin", text)
+        self.assertNotIn("git-ai-commit-linux-arm64", text)
 
     def test_rejects_draft_release(self):
         self.release["draft"] = True
@@ -81,7 +78,7 @@ class RenderTest(unittest.TestCase):
         self.release["assets"] = [
             asset
             for asset in self.release["assets"]
-            if asset["name"] != "git-ai-commit-linux-arm64"
+            if asset["name"] != "git-ai-commit-linux-amd64"
         ]
         with self.assertRaises(generator.FormulaError):
             generator.render_formula(self.release)
@@ -225,8 +222,8 @@ class TapWriteTest(unittest.TestCase):
         base = self.render_for("v0.1.17")
         existing = self.write_existing(
             base.replace(
-                "releases/download/v0.1.17/git-ai-commit-linux-arm64",
-                "releases/download/v0.1.16/git-ai-commit-linux-arm64",
+                "releases/download/v0.1.17/git-ai-commit-linux-amd64",
+                "releases/download/v0.1.16/git-ai-commit-linux-amd64",
             )
         )
         with self.assertRaises(generator.FormulaError):
