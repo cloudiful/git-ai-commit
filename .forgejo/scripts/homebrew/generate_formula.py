@@ -41,6 +41,17 @@ EXTRA_ASSETS = (
     "SHA256SUMS",
 )
 EXPECTED_ASSETS = frozenset(ASSETS) | frozenset(EXTRA_ASSETS)
+ARCHIVE_SUFFIX = ".tar.zst"
+ARCHIVE_ASSETS = frozenset(
+    {
+        "git-ai-commit-macos-arm64.tar.zst",
+        "git-ai-commit-linux-amd64.tar.zst",
+        "git-ai-commit-linux-amd64-musl.tar.zst",
+        "git-ai-commit-windows-amd64.zip",
+        "git-ai-commit-windows-amd64.msi",
+        "SHA256SUMS",
+    }
+)
 
 
 class FormulaError(Exception):
@@ -102,10 +113,18 @@ def validate_release(
         by_name[name] = asset
 
     names = set(by_name)
-    if names != EXPECTED_ASSETS:
+    if names == ARCHIVE_ASSETS:
+        expected_assets = ARCHIVE_ASSETS
+        archive = True
+    elif names == EXPECTED_ASSETS:
+        expected_assets = EXPECTED_ASSETS
+        archive = False
+    else:
+        archive = any(name.endswith(ARCHIVE_SUFFIX) for name in names)
+        expected_assets = ARCHIVE_ASSETS if archive else EXPECTED_ASSETS
         details = []
-        missing = sorted(EXPECTED_ASSETS - names)
-        unexpected = sorted(names - EXPECTED_ASSETS)
+        missing = sorted(expected_assets - names)
+        unexpected = sorted(names - expected_assets)
         if missing:
             details.append("missing " + ", ".join(missing))
         if unexpected:
@@ -114,8 +133,13 @@ def validate_release(
             "release assets do not match the expected set (" + "; ".join(details) + ")"
         )
 
+    formula_assets = {
+        (name + ARCHIVE_SUFFIX if archive else name): prefix
+        for name, prefix in ASSETS.items()
+    }
+
     values: dict[str, str] = {}
-    for name in sorted(EXPECTED_ASSETS):
+    for name in sorted(expected_assets):
         asset = by_name[name]
         if asset.get("state") != "uploaded":
             raise FormulaError(
@@ -136,10 +160,17 @@ def validate_release(
                 f"release asset {name} has unexpected download URL: {url!r}"
             )
 
-        if name in ASSETS:
-            prefix = ASSETS[name]
+        if name in formula_assets:
+            prefix = formula_assets[name]
             values[f"{prefix}_URL"] = expected
             values[f"{prefix}_SHA256"] = digest_match.group(1)
+
+    if archive:
+        values["INSTALL_LINE"] = 'bin.install "git-ai-commit"'
+    else:
+        values["INSTALL_LINE"] = (
+            'bin.install Dir["git-ai-commit-*"].first => "git-ai-commit"'
+        )
 
     return version, values
 
@@ -158,15 +189,23 @@ def render_formula(
 def existing_version(text: str) -> tuple[int, int, int]:
     versions: set[tuple[int, int, int]] = set()
     assets: set[str] = set()
+    kinds: set[bool] = set()
     for match in STABLE_URL.finditer(text):
         url_version = "v{}.{}.{}".format(
             match.group("major"), match.group("minor"), match.group("patch")
         )
         versions.add(parse_version(url_version))
-        assets.add(match.group("asset"))
+        asset = match.group("asset")
+        archive = asset.endswith(ARCHIVE_SUFFIX)
+        kinds.add(archive)
+        if archive:
+            asset = asset[: -len(ARCHIVE_SUFFIX)]
+        assets.add(asset)
 
     if not versions:
         raise FormulaError("existing formula has no canonical release download URL")
+    if len(kinds) > 1:
+        raise FormulaError("existing formula mixes raw and tar.zst download URLs")
     if len(versions) > 1:
         listed = ", ".join(sorted(format_version(item) for item in versions))
         raise FormulaError(
