@@ -23,7 +23,7 @@ class GitAiCommit < Formula
   end
 
   def install
-    bin.install Dir["git-ai-commit-*"].first => "git-ai-commit"
+    ${INSTALL_LINE}
   end
 
   test do
