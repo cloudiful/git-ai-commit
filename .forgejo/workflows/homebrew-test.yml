@@ -11,17 +11,12 @@ on:
       - ".forgejo/scripts/homebrew/**"
       - ".forgejo/workflows/homebrew-test.yml"
 
-permissions:
-  contents: read
-
 jobs:
   test:
     if: >-
       ${{ github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: aio
-    permissions:
-      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
